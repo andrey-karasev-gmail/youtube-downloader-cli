@@ -9,7 +9,7 @@
  * fork of ytdl-core.
  *
  * Usage:
- *   yt-dl <url> [--quality 1080p|720p|highest|lowest] [--out dir]
+ *   yt-dl <url> [--quality 1080p|720p|highest|lowest] [--out dir] [--max-size <MB>]
  *   yt-dl <url> --audio [--mp3]
  *   yt-dl <url> --info
  */
@@ -28,12 +28,14 @@ interface Options {
   info: boolean;
   /** Seconds to capture, then stop. Mainly for live streams, which never end on their own. */
   duration: number | undefined;
+  /** Cap the total download size, in megabytes (e.g. 48 for Telegram's 50 MB file limit). */
+  maxSizeMB: number | undefined;
 }
 
 const USAGE = `yt-dl — download a YouTube video without ads
 
 Usage:
-  yt-dl <url> [--quality <label|highest|lowest>] [--out <dir>]
+  yt-dl <url> [--quality <label|highest|lowest>] [--out <dir>] [--max-size <MB>]
   yt-dl <url> --audio [--mp3]
   yt-dl <url> --info
 
@@ -44,6 +46,7 @@ Options:
   --mp3              Convert audio to MP3 (needs ffmpeg; implies --audio)
   --info             Print video info and available formats, download nothing
   --duration <sec>   Capture only this many seconds, then stop (for live streams)
+  --max-size <MB>    Cap the total download size (e.g. 48 for Telegram's 50 MB file limit)
   --help             Show this help`;
 
 function parseArgs(argv: string[]): Options {
@@ -56,6 +59,7 @@ function parseArgs(argv: string[]): Options {
     mp3: false,
     info: false,
     duration: undefined,
+    maxSizeMB: undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -76,6 +80,13 @@ function parseArgs(argv: string[]): Options {
         process.exit(1);
       }
       opts.duration = seconds;
+    } else if (arg === '--max-size') {
+      const mb = Number(argv[++i]);
+      if (!Number.isFinite(mb) || mb <= 0) {
+        console.error('--max-size needs a positive number of megabytes.');
+        process.exit(1);
+      }
+      opts.maxSizeMB = mb;
     } else if (arg === '--quality') {
       opts.quality = argv[++i] ?? 'highest';
     } else if (arg === '--out') {
@@ -87,6 +98,13 @@ function parseArgs(argv: string[]): Options {
         process.exit(1);
       }
       opts.duration = seconds;
+    } else if (arg.startsWith('--max-size=')) {
+      const mb = Number(arg.slice('--max-size='.length));
+      if (!Number.isFinite(mb) || mb <= 0) {
+        console.error('--max-size needs a positive number of megabytes.');
+        process.exit(1);
+      }
+      opts.maxSizeMB = mb;
     } else if (arg.startsWith('--quality=')) {
       opts.quality = arg.slice('--quality='.length);
     } else if (arg.startsWith('--out=')) {
@@ -143,9 +161,14 @@ function byQualityDesc(a: VideoFormat, b: VideoFormat): number {
 }
 
 /** Best combined (video+audio in one file) format for the requested quality. */
-function pickCombinedFormat(formats: readonly VideoFormat[], quality: string): VideoFormat | undefined {
+function pickCombinedFormat(
+  formats: readonly VideoFormat[],
+  quality: string,
+  maxBytes?: number,
+): VideoFormat | undefined {
   const combined = formats
     .filter((f) => f.hasVideo && f.hasAudio && !f.isDrm && !f.isOtf)
+    .filter((f) => maxBytes === undefined || (f.contentLength !== undefined && f.contentLength <= maxBytes))
     .sort(byQualityDesc);
   if (combined.length === 0) return undefined;
   if (quality === 'lowest') return combined[combined.length - 1];
@@ -160,30 +183,88 @@ function pickCombinedFormat(formats: readonly VideoFormat[], quality: string): V
   return combined[0];
 }
 
-function pickVideoOnlyFormat(formats: readonly VideoFormat[], quality: string): VideoFormat | undefined {
+/** Video-only formats in preference order for the requested quality. */
+function rankedVideoOnly(formats: readonly VideoFormat[], quality: string): VideoFormat[] {
   const videoOnly = formats
     .filter((f) => f.hasVideo && !f.hasAudio && !f.isDrm && !f.isOtf)
     .sort(byQualityDesc);
-  if (videoOnly.length === 0) return undefined;
-  if (quality === 'lowest') return videoOnly[videoOnly.length - 1];
-  if (quality === 'highest') return videoOnly[0];
+  if (videoOnly.length === 0) return [];
+  if (quality === 'lowest') return [...videoOnly].reverse();
+  if (quality === 'highest') return videoOnly;
   const exact = videoOnly.find((f) => f.qualityLabel === quality);
-  if (exact) return exact;
+  if (exact) return [exact, ...videoOnly.filter((f) => f !== exact)];
   const wanted = Number.parseInt(quality, 10);
   if (!Number.isNaN(wanted)) {
     const atOrBelow = videoOnly.filter((f) => heightOf(f) <= wanted);
-    if (atOrBelow.length > 0) return atOrBelow[0];
+    if (atOrBelow.length > 0) return atOrBelow;
   }
-  return videoOnly[0];
+  return videoOnly;
 }
 
-function pickAudioFormat(formats: readonly VideoFormat[]): VideoFormat | undefined {
+function pickVideoOnlyFormat(
+  formats: readonly VideoFormat[],
+  quality: string,
+  maxBytes?: number,
+): VideoFormat | undefined {
+  const ranked = rankedVideoOnly(formats, quality).filter(
+    (f) => maxBytes === undefined || (f.contentLength !== undefined && f.contentLength <= maxBytes),
+  );
+  return ranked[0];
+}
+
+/**
+ * Best (video-only, audio-only) pair whose combined size fits the cap.
+ * Video quality wins: the outer loop walks videos best-first, and for each
+ * video takes the best audio that still fits the remaining budget.
+ */
+function pickVideoAudioPair(
+  formats: readonly VideoFormat[],
+  quality: string,
+  maxBytes: number,
+): { video: VideoFormat; audio: VideoFormat } | undefined {
+  const videos = rankedVideoOnly(formats, quality).filter((f) => f.contentLength !== undefined);
+  const audios = formats
+    .filter((f) => f.hasAudio && !f.hasVideo && !f.isDrm && !f.isOtf && f.contentLength !== undefined)
+    .sort((a, b) => (b.audioBitrate ?? 0) - (a.audioBitrate ?? 0));
+  for (const video of videos) {
+    for (const audio of audios) {
+      if (video.contentLength! + audio.contentLength! <= maxBytes) return { video, audio };
+    }
+  }
+  return undefined;
+}
+
+/** Smallest video+audio total size available (combined or separate streams). */
+function smallestVideoSize(formats: readonly VideoFormat[]): number | undefined {
+  const sizes: number[] = [];
+  for (const f of formats) {
+    if (f.hasVideo && f.hasAudio && !f.isDrm && !f.isOtf && f.contentLength !== undefined) {
+      sizes.push(f.contentLength);
+    }
+  }
+  const videoSizes = formats
+    .filter((f) => f.hasVideo && !f.hasAudio && !f.isDrm && !f.isOtf && f.contentLength !== undefined)
+    .map((f) => f.contentLength!);
+  const audioSizes = formats
+    .filter((f) => f.hasAudio && !f.hasVideo && !f.isDrm && !f.isOtf && f.contentLength !== undefined)
+    .map((f) => f.contentLength!);
+  if (videoSizes.length > 0 && audioSizes.length > 0) {
+    sizes.push(Math.min(...videoSizes) + Math.min(...audioSizes));
+  }
+  return sizes.length > 0 ? Math.min(...sizes) : undefined;
+}
+
+function pickAudioFormat(formats: readonly VideoFormat[], maxBytes?: number): VideoFormat | undefined {
+  const audioOnly = formats.filter((f) => f.hasAudio && !f.hasVideo && !f.isDrm && !f.isOtf);
+  if (maxBytes !== undefined) {
+    return audioOnly
+      .filter((f) => f.contentLength !== undefined && f.contentLength <= maxBytes)
+      .sort((a, b) => (b.audioBitrate ?? 0) - (a.audioBitrate ?? 0))[0];
+  }
   try {
     return chooseFormat(formats, { quality: Quality.HighestAudio });
   } catch {
-    return formats
-      .filter((f) => f.hasAudio && !f.hasVideo && !f.isDrm && !f.isOtf)
-      .sort((a, b) => (b.audioBitrate ?? 0) - (a.audioBitrate ?? 0))[0];
+    return audioOnly.sort((a, b) => (b.audioBitrate ?? 0) - (a.audioBitrate ?? 0))[0];
   }
 }
 
@@ -380,6 +461,14 @@ async function main(): Promise<void> {
     );
   }
 
+  const maxBytes =
+    opts.maxSizeMB !== undefined ? Math.round(opts.maxSizeMB * 1024 * 1024) : undefined;
+  if (maxBytes !== undefined && info.videoDetails.isLive) {
+    console.error('--max-size cannot be verified for a live stream: its size is unknown until it ends.');
+    console.error('Use --duration <seconds> to capture a bounded slice instead.');
+    process.exit(1);
+  }
+
   mkdirSync(opts.outDir, { recursive: true });
   const ffmpeg = await hasFfmpeg();
 
@@ -392,9 +481,13 @@ async function main(): Promise<void> {
   }
 
   if (opts.audioOnly) {
-    const audio = pickAudioFormat(info.formats);
+    const audio = pickAudioFormat(info.formats, maxBytes);
     if (!audio) {
-      console.error('No audio stream found for this video.');
+      if (maxBytes !== undefined) {
+        console.error(`No audio stream fits within --max-size ${opts.maxSizeMB} MB.`);
+      } else {
+        console.error('No audio stream found for this video.');
+      }
       process.exit(1);
     }
     const ext = audio.container === 'mp4' ? 'm4a' : audio.container;
@@ -408,8 +501,26 @@ async function main(): Promise<void> {
         return;
       }
       const mp3Path = dest.replace(/\.[^.]+$/, '.mp3');
+      // With --max-size, the MP3 itself must fit the cap: re-encode at a
+      // bitrate derived from the cap and the video length (the source audio
+      // alone fitting the cap is not enough — MP3 at q:a 2 runs ~190 kbps).
+      // Without a cap, keep the quality-based VBR encode.
+      const mp3Args =
+        maxBytes !== undefined
+          ? [
+              '-y',
+              '-i',
+              dest,
+              '-vn',
+              '-c:a',
+              'libmp3lame',
+              '-b:a',
+              `${Math.max(48, Math.min(192, Math.floor(((maxBytes * 8) / info.videoDetails.lengthSeconds / 1000))))}k`,
+              mp3Path,
+            ]
+          : ['-y', '-i', dest, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', mp3Path];
       console.log('Converting to MP3…');
-      await runFfmpeg(['-y', '-i', dest, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', mp3Path]);
+      await runFfmpeg(mp3Args);
       rmSync(dest);
       console.log(`Saved: ${mp3Path}`);
     } else {
@@ -419,7 +530,7 @@ async function main(): Promise<void> {
   }
 
   // Video: prefer a single combined stream; otherwise merge best video + audio with ffmpeg.
-  const combined = pickCombinedFormat(info.formats, opts.quality);
+  const combined = pickCombinedFormat(info.formats, opts.quality, maxBytes);
   if (combined) {
     const dest = uniquePath(opts.outDir, title, combined.container);
     console.log(
@@ -437,10 +548,29 @@ async function main(): Promise<void> {
     console.error('Install ffmpeg, or use --audio for audio only.');
     process.exit(1);
   }
-  const video = pickVideoOnlyFormat(info.formats, opts.quality);
-  const audio = pickAudioFormat(info.formats);
+  let video: VideoFormat | undefined;
+  let audio: VideoFormat | undefined;
+  if (maxBytes !== undefined) {
+    const pair = pickVideoAudioPair(info.formats, opts.quality, maxBytes);
+    if (pair) {
+      video = pair.video;
+      audio = pair.audio;
+    }
+  } else {
+    video = pickVideoOnlyFormat(info.formats, opts.quality);
+    audio = pickAudioFormat(info.formats);
+  }
   if (!video || !audio) {
-    console.error('Could not find usable video or audio streams for this video.');
+    if (maxBytes !== undefined) {
+      const smallest = smallestVideoSize(info.formats);
+      console.error(
+        `Nothing fits within --max-size ${opts.maxSizeMB} MB.` +
+          (smallest !== undefined ? ` Smallest video+audio option is about ${formatSize(smallest)}.` : '') +
+          ' Try a lower --quality, --audio, or a bigger --max-size.',
+      );
+    } else {
+      console.error('Could not find usable video or audio streams for this video.');
+    }
     process.exit(1);
   }
   const tmpVideo = path.join(opts.outDir, `.tmp-video.${video.container}`);

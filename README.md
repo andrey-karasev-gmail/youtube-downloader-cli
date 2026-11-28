@@ -25,6 +25,7 @@ yt-dl <url> --audio                          # audio only
 yt-dl <url> --audio --mp3                    # audio only, converted to MP3
 yt-dl <url> --info                           # show title, length, formats — download nothing
 yt-dl <url> --duration 60                    # capture 60 seconds of a live stream
+yt-dl <url> --max-size 48                    # best quality that fits in 48 MB (e.g. Telegram's 50 MB file limit)
 ```
 
 Live streams have no end, so download them with `--duration <seconds>` — otherwise the capture runs until you stop it with Ctrl+C.
@@ -34,6 +35,7 @@ The file is named after the video title. If a file with that name already exists
 ## Notes
 
 - Works with regular videos, Shorts, and livestream recordings (`/live/` links). A stream that is live **right now** downloads from the moment you start it.
+- `--max-size <MB>` picks the best video+audio combination whose total size fits the cap (video quality wins over audio quality). If nothing fits, it says so and prints the smallest available size — try `--audio` or a bigger cap. Live streams have no known size, so `--max-size` does not apply to them; use `--duration` instead.
 - Age-restricted and private videos need a signed-in session — not supported.
 - YouTube changes its internals from time to time; if a download fails, update the extractor: `npm update @distube/ytdl-core`.
 - Download videos for personal use and respect the creator's rights.
